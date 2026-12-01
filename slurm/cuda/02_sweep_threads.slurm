@@ -10,16 +10,18 @@
 #SBATCH --time=00:20:00
 #SBATCH --ntasks=1
 
+# Effect of threads per block. Blocks are derived per thread count so every point
+# is covered (blocks = ceil(rows / threads)); only the block shape changes.
 source slurm/common.sh
+load_cuda_modules
 need_bins "$BIN_CUDA"
 ensure_datasets
 
 init_cuda_csv "sweep_threads"
+ROWS=$(dataset_rows "$DATASET")
 
-for mode in $CUDA_MODES; do
-	for t in $BLOCK_LIST; do
-		run_timed_cuda "threads_sweep" "$BIN_CUDA" "$t" "$mode" "$K"
-	done
+for t in $CUDA_THREAD_LIST; do
+	run_timed_cuda "threads_sweep" "$BIN_CUDA" "$t" cuda "$K" "$(cuda_blocks "$ROWS" "$t")"
 done
 
 echo "Results in $CSV"

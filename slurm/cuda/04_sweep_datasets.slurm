@@ -11,10 +11,10 @@
 #SBATCH --ntasks=1
 
 source slurm/common.sh
+load_cuda_modules
 need_bins "$BIN_SERIAL" "$BIN_OMP" "$BIN_CUDA"
 
 init_cuda_csv "sweep_datasets"
-BEST_THREADS="${BEST_THREADS:-256}"
 DATASET_LIST="${DATASET_LIST:-datasets/100000x5.csv datasets/500000x5.csv datasets/1000000x5.csv}"
 
 for ds in $DATASET_LIST; do
@@ -22,12 +22,11 @@ for ds in $DATASET_LIST; do
 		echo "Skipping missing $ds"
 		continue
 	}
-	export DATASET="$ds"
-	run_timed_cuda "baseline_serial" "$BIN_SERIAL" 1 "serial" "$K"
-	run_timed_cuda "baseline_omp8" "$BIN_OMP" 8 "omp" "$K"
-	for mode in $CUDA_MODES; do
-		run_timed_cuda "cuda_ds" "$BIN_CUDA" "$BEST_THREADS" "$mode" "$K"
-	done
+	DATASET="$ds" # run_timed_cuda reads the global
+	BLOCKS=$(cuda_blocks "$(dataset_rows "$DATASET")" "$BEST_THREADS")
+	run_timed_cuda "baseline_serial" "$BIN_SERIAL" 1 serial "$K" 1
+	run_timed_cuda "baseline_omp8" "$BIN_OMP" 8 omp "$K" 1
+	run_timed_cuda "cuda_ds" "$BIN_CUDA" "$BEST_THREADS" cuda "$K" "$BLOCKS"
 done
 
 echo "Results in $CSV"

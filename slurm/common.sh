@@ -41,8 +41,8 @@ need_bins() {
 
 ensure_datasets() {
 	if [[ ! -f "$DATASET" || ! -f "$DEBUG_DATASET" ]]; then
-		echo "Datasets missing, generating synthetic ones (python3 slurm/gen_datasets.py)"
-		python3 slurm/gen_datasets.py
+		echo "Datasets missing, generating synthetic ones (python3 slurm/openmp/gen_datasets.py)"
+		python3 "$(ls slurm/gen_datasets.py slurm/openmp/gen_datasets.py 2>/dev/null | head -n1)"
 	fi
 }
 
@@ -82,30 +82,86 @@ run_timed_with_k() {
 }
 
 # ---- CUDA-specific tunables & logging ----
-BLOCK_LIST="${BLOCK_LIST:-32 64 128 256 512 1024}"
+# Threads per block to sweep (CUDA wants multiples of the warp size, max 1024)
+CUDA_THREAD_LIST="${CUDA_THREAD_LIST:-32 64 128 256 512 1024}"
+# Block-count sweep, expressed as a multiple of the minimum number of blocks that
+# covers the dataset (ceil(rows/threads)). The kernel is NOT grid-stride: it handles
+# exactly blocks*threads points, so fewer blocks than the minimum = unassigned points
+# and wrong results. Factors > 1 launch extra (idle) blocks, which measures launch overhead.
+BLOCK_FACTOR_LIST="${BLOCK_FACTOR_LIST:-1 2 4 8 16}"
 K_LIST="${K_LIST:-4 8 16 32 64 128}"
-CUDA_MODES="${CUDA_MODES:-cuda}" # add e.g. "cuda cuda_shared" if you have multiple modes
+BEST_THREADS="${BEST_THREADS:-256}"
 CUDA_RESULTS="$RESULTS/cuda"
 mkdir -p "$CUDA_RESULTS"
 
-# run_timed_cuda <label> <bin> <threads_per_block> <mode> <k> [extra args...]
+# load_cuda_modules: same toolchain as 00_build.slurm (the binary needs libcudart at runtime)
+load_cuda_modules() {
+	if command -v module >/dev/null 2>&1; then
+		module load cluster/wice/gpu_p100 GCC/13.3.0 CUDA/12.6.0
+	fi
+}
+
+# die <msg>: print to stderr and abort the job
+die() { echo "ERROR: $*" >&2; exit 1; }
+
+# require_uint <name> <value>: guards every number we hand to the binary, because
+# main_*.cpp parses them with std::stoi/stoul, which throw on "", "cuda", "-", ...
+require_uint() {
+	[[ "$2" =~ ^[0-9]+$ ]] || die "$1='$2' is not a non-negative integer (the binary would die with a stoi exception)"
+}
+
+# dataset_rows <file>: number of data rows (= points) in the CSV
+dataset_rows() { awk 'NF{n++} END{print n+0}' "$1"; }
+
+# cuda_blocks <rows> <threads> [factor=1]: blocks needed to cover every point, times factor
+cuda_blocks() {
+	local rows="$1" threads="$2" factor="${3:-1}"
+	require_uint rows "$rows"; require_uint threads "$threads"; require_uint factor "$factor"
+	echo $(( ((rows + threads - 1) / threads) * factor ))
+}
+
+# run_timed_cuda <label> <bin> <threads_per_block> <mode> <k> <blocks> [extra args...]
+# <mode> is "cuda" for the CUDA binary, anything else (serial/omp) is passed as --mode.
+# Uses the global $DATASET, $REPS, $SEED, $RUNS and $CSV (see init_cuda_csv).
+# Output CSV columns: label,gpu,dataset,blocks,threads,k,run,bestdist,seconds,steps
 run_timed_cuda() {
-	local label="$1" bin="$2" threads="$3" mode="$4" k="$5"
-	shift 5
-	local run out stdout steps ds_name gpu_name
+	[[ $# -ge 6 ]] || die "run_timed_cuda needs <label> <bin> <threads> <mode> <k> <blocks>, got $# args: $*"
+	local label="$1" bin="$2" threads="$3" mode="$4" k="$5" blocks="$6"
+	shift 6
+	require_uint threads "$threads"; require_uint k "$k"; require_uint blocks "$blocks"
+	require_uint REPS "$REPS"; require_uint SEED "$SEED"; require_uint RUNS "$RUNS"
+	((blocks >= 1 && threads >= 1 && k >= 1 && REPS >= 1 && SEED >= 1)) || die "blocks/threads/k/REPS/SEED must be >= 1"
+	[[ -f "$DATASET" ]] || die "dataset $DATASET not found"
+
+	local run out stdout steps ds_name gpu_name nfields
+	local dist secs actual_blocks actual_threads
+	local -a modeargs=()
+	[[ "$mode" != "cuda" ]] && modeargs=(--mode "$mode")
 	ds_name=$(basename "$DATASET")
-	gpu_name=$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -n1 | tr ' ' '_' || echo "cpu")
+	gpu_name=$( (nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -n1 | tr ' ' '_') || true)
+	[[ -n "$gpu_name" ]] || gpu_name="cpu"
 
 	for run in $(seq 1 "$RUNS"); do
-		out="$OUT/${label}_${mode}_t${threads}_k${k}_r${run}.csv"
-		stdout=$("$bin" --input "$DATASET" --output "$out" --repetitions "$REPS" \
-			--k "$k" --seed "$SEED" --threads "$threads" --mode "$mode" "$@" \
-			2>>"$CUDA_RESULTS/stderr_${label}.log" | tail -n1)
-		# stdout: type,blocks,threads,file,seed,clusters,reps,bestdist,seconds
-		IFS=',' read -r _ actual_blocks actual_threads _ _ _ _ dist secs <<<"$stdout"
+		out="$OUT/${label}_${ds_name%.csv}_t${threads}_b${blocks}_k${k}_r${run}.csv"
+		rm -f "$out"
+		stdout=$("$bin" --input "$DATASET" --output "$out" --repetitions "$REPS" --k "$k" --seed "$SEED" --blocks "$blocks" --threads "$threads" "${modeargs[@]}" "$@" 2>>"$CUDA_RESULTS/stderr_${label}.log" | tail -n1) || true
+		if [[ ! -s "$out" || -z "$stdout" ]]; then
+			echo "[$label] run $run FAILED (no output) - see $CUDA_RESULTS/stderr_${label}.log" >&2
+			continue
+		fi
+		# The CUDA binary prints "Created new directory"/"Directory already exists" before the
+		# result line, hence tail -n1 above.
+		# cuda:       type,blocks,threads,file,seed,clusters,reps,bestdist,seconds       (9 fields)
+		# serial/omp: type,mode,blocks,threads,file,seed,clusters,reps,bestdist,seconds (10 fields)
+		nfields=$(awk -F',' '{print NF}' <<<"$stdout")
+		if ((nfields == 9)); then
+			IFS=',' read -r _ actual_blocks actual_threads _ _ _ _ dist secs <<<"$stdout"
+		else
+			IFS=',' read -r _ _ actual_blocks actual_threads _ _ _ _ dist secs <<<"$stdout"
+		fi
 		steps=$(head -n1 "$out" | sed 's/# Steps: *//; s/,/;/g')
-		echo "$label,$gpu_name,$ds_name,$mode,$actual_blocks,$actual_threads,$k,$run,$dist,$secs,$steps" >>"$CSV"
-		echo "[$label] gpu=$gpu_name ds=$ds_name mode=$mode blocks=$actual_blocks threads=$actual_threads k=$k run=$run -> ${secs}s"
+		echo "$label,$gpu_name,$ds_name,$actual_blocks,$actual_threads,$k,$run,$dist,$secs,$steps" >>"$CSV"
+		echo "[$label] gpu=$gpu_name ds=$ds_name blocks=$actual_blocks threads=$actual_threads k=$k run=$run -> ${secs}s"
 	done
 }
 
@@ -119,5 +175,5 @@ init_csv_k() { # init_csv <name>
 }
 init_cuda_csv() { # init_cuda_csv <name>
 	CSV="$CUDA_RESULTS/$1.csv"
-	echo "label,gpu,dataset,mode,blocks,threads,k,run,bestdist,seconds,steps" >"$CSV"
+	echo "label,gpu,dataset,blocks,threads,k,run,bestdist,seconds,steps" >"$CSV"
 }

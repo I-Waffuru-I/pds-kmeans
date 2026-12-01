@@ -58,8 +58,9 @@ __global__ void assignPtsToCentroids(const double *data,
   // being pixel p
   // find closest cluster
   // check if this can be sped up through coalescent MA
-  size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
-  if (idx < rows) { // moet tot syncthreads hieronder geraken
+  size_t stride = gridDim.x * blockDim.x;
+  for (size_t idx = blockIdx.x * blockDim.x + threadIdx.x; idx < rows;
+       idx += stride) { // moet tot syncthreads hieronder geraken
     int bestK = 0;
     double minDist = DBL_MAX;
     for (size_t j = 0; j < k; j++) {
@@ -89,12 +90,11 @@ __global__ void assignPtsToCentroids(const double *data,
     atomicAdd(sTotal, minDist);
   } // einde calc
 
-
   __syncthreads();
 
   // mergen van results
 
-  for (size_t i = threadIdx.x; i < k*cols; i += blockDim.x)
+  for (size_t i = threadIdx.x; i < k * cols; i += blockDim.x)
     atomicAdd(&sums[i], sSums[i]);
   for (size_t i = threadIdx.x; i < k; i += blockDim.x)
     atomicAdd(&counts[i], sCounts[i]);
@@ -131,6 +131,7 @@ __global__ void updateCentroids(double *centroids, double *sums, int *counts,
   counts[idx] = 0;
 }
 
+// CLEAN
 // tmp werken met serial stuk om te checken of de eerste kernel werkt
 void tmpUpdateCentroids(const double *data, double *centroids,
                         const double *pointInCentroid, size_t rows, size_t cols,
@@ -236,9 +237,9 @@ int kmeansCUDA(Rng &rng, const std::string &inputFile,
                         datafmt.rows * datafmt.cols * sizeof(double),
                         cudaMemcpyHostToDevice));
 
-  int threads = 256;
-  int blocks = (datafmt.rows + threads - 1) / threads;
-
+  int threads = (numThreads > 1 && numThreads <= 1024) ? numThreads : 256;
+  int blocks =
+      (numBlocks > 0) ? numBlocks : (datafmt.rows + threads - 1) / threads;
   // dient als timer
   cudaEvent_t startAllEvt, stopAllEvt;
   CUDA_CHECK(cudaEventCreate(&startAllEvt));
@@ -246,7 +247,8 @@ int kmeansCUDA(Rng &rng, const std::string &inputFile,
 
   CUDA_CHECK(cudaEventRecord(startAllEvt));
 
-  size_t sharedMem = (2 * numClusters * datafmt.cols + 1) * sizeof(double) + numClusters *sizeof(int);
+  size_t sharedMem = (2 * numClusters * datafmt.cols + 1) * sizeof(double) +
+                     numClusters * sizeof(int);
 
   for (int r = 0; r < repetitions; r++) {
     // start anew & push to gpu for each rep

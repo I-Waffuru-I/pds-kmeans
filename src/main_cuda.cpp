@@ -106,7 +106,8 @@ int mainCxx(const std::vector<std::string> &args) {
   unsigned long seed = 54030599202;
 
   int numClusters = -1, repetitions = -1;
-  int numBlocks = 1, numThreads = 1;
+  // 0 for automatic
+  int numBlocks = 0, numThreads = 1;
   for (size_t i = 0; i < args.size(); i += 2) {
     if (args[i] == "--input")
       inputFileName = args[i + 1];
