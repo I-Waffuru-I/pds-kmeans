@@ -7,7 +7,7 @@ if [[ -n "${SLURM_SUBMIT_DIR:-}" ]]; then ROOT="${PROJECT_ROOT:-$SLURM_SUBMIT_DI
 cd "$ROOT"
 
 # ---- tunables (override with e.g. `sbatch --export=ALL,DATASET=... script.slurm`) ----
-DATASET="${DATASET:-datasets/100000x5.csv}"
+DATASET="${DATASET:-datasets/1Mx4.csv}"
 DEBUG_DATASET="${DEBUG_DATASET:-datasets/mouse_500x2.csv}"
 K="${K:-10}"
 REPS="${REPS:-5}"

@@ -10,7 +10,7 @@
 source slurm/common.sh
 
 module --force purge
-module load cluster/wice/gpu_p100
+module load cluster/wice/gpu_a100
 module load GCC/13.3.0 CUDA/12.6.0
 
 echo "== build =="
