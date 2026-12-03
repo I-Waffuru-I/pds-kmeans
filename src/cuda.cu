@@ -31,14 +31,13 @@ namespace fs = std::filesystem;
 __global__ void assignPtsToCentroids(const double *data,
                                      const double *centroids,
                                      int *pointInCentroid, double *sums,
-                                     int *counts, double *sqDist, size_t rows,
-                                     size_t cols, size_t k, bool *changed) {
+                                     int *counts, size_t rows, size_t cols,
+                                     size_t k, bool *changed) {
 
   extern __shared__ double smem[];
-  double *sCentroids = smem;             // k*cols
-  double *sSums = sCentroids + k * cols; // k*cols
-  double *sTotal = sSums + k * cols;     // 1
-  int *sCounts = (int *)(sTotal + 1);    // k   (ints last: alignment)
+  double *sCentroids = smem;                // k*cols
+  double *sSums = sCentroids + k * cols;    // k*cols
+  int *sCounts = (int *)(sSums + k * cols); // k   (ints last: alignment)
 
   // init
   for (size_t i = threadIdx.x; i < k * cols; i += blockDim.x) {
@@ -47,8 +46,6 @@ __global__ void assignPtsToCentroids(const double *data,
   }
   for (size_t i = threadIdx.x; i < k; i += blockDim.x)
     sCounts[i] = 0;
-  if (threadIdx.x == 0)
-    *sTotal = 0.0;
 
   __syncthreads();
 
@@ -87,7 +84,6 @@ __global__ void assignPtsToCentroids(const double *data,
       atomicAdd(&sSums[(size_t)bestK * cols + c], data[idx * cols + c]);
     }
     atomicAdd(&sCounts[bestK], 1);
-    atomicAdd(sTotal, minDist);
   } // einde calc
 
   __syncthreads();
@@ -98,9 +94,6 @@ __global__ void assignPtsToCentroids(const double *data,
     atomicAdd(&sums[i], sSums[i]);
   for (size_t i = threadIdx.x; i < k; i += blockDim.x)
     atomicAdd(&counts[i], sCounts[i]);
-
-  if (threadIdx.x == 0)
-    atomicAdd(sqDist, *sTotal);
 }
 
 // __global__ void updateCentroids(double *centroids, double *sums, int *counts,
@@ -112,23 +105,74 @@ __global__ void updateCentroids(double *centroids, double *sums, int *counts,
   if (idx >= k)
     return;
 
-  double sq = 0;
   if (counts[idx] > 0) {
     for (size_t c = 0; c < cols; c++) {
-      double newVal = sums[idx * cols + c] / counts[idx];
-      double diff = newVal - centroids[idx * cols + c];
-      sq += diff * diff;
-      centroids[idx * cols + c] = newVal;
+      centroids[idx * cols + c] = sums[idx * cols + c] / counts[idx];
     }
   }
-  // CLEAN
-  // moved[idx] = sqrt(sq);
-
   // reset voor volgende step
   for (size_t c = 0; c < cols; c++) {
     sums[idx * cols + c] = 0;
   }
   counts[idx] = 0;
+}
+
+// CLEAN
+/* https://thrust.readthedocs.io/en/latest/group__transformed__reductions_gaba339b23d412c93369720f2df77914ed.html
+struct absolute_value : public unary_function<T,T> {
+  __host__ __device__ T operator()(const T &x) const
+  {
+    return x < T(0) ? -x : x;
+  }
+};
+...
+int data[6] = {-1, 0, -2, -2, 1, -3};
+int result = thrust::transform_reduce(thrust::host,
+                                      data, data + 6,
+                                      absolute_value<int>(),
+                                      0,
+                                      thrust::maximum<int>());
+*/
+__global__ void sumSquaredDist(const double *data, const double *centroids,
+                               const int *assign, double *total, size_t rows,
+                               size_t cols) {
+  double local = 0.0;
+  size_t idx = blockIdx.x * (size_t)blockDim.x + threadIdx.x;
+  for (size_t i = idx; i < rows; i += (size_t)gridDim.x * blockDim.x) {
+    const double *c = &centroids[(size_t)assign[i] * cols];
+    for (size_t j = 0; j < cols; j++) {
+      double d = data[i * cols + j] - c[j];
+      local += d * d;
+    }
+  }
+
+  // crazy wizardry gevonden in een public repo
+  // fixen van bitshift operations is ook wat geholpen door ai want daar zijn we
+  // niet ervaren genoeg voor.
+  // Met 32 t in een warp laat ge threads 1-16 hun
+  // value updaten met die van 17-32 dan 1-8 die van 9-16, etc tot ge de som
+  // hebt
+  for (int off = 16; off > 0; off >>= 1)
+    local += __shfl_down_sync(0xffffffff, local, off);
+
+  // one value per warp set into shared memory and then reduced by first warp
+  __shared__ double warpSum[32];
+  int lane = threadIdx.x & 31;
+  int warp = threadIdx.x >> 5;
+  // laat lane 0 de som schrijven van die zen warp
+  if (lane == 0)
+    warpSum[warp] = local;
+  __syncthreads();
+
+  if (warp == 0) {
+    int nWarps = (blockDim.x + 31) / 32;
+    local = (lane < nWarps) ? warpSum[lane] : 0.0;
+    // opnieuw, tel de sums van elke warp op met die crazy trick
+    for (int off = 16; off > 0; off >>= 1)
+      local += __shfl_down_sync(0xffffffff, local, off);
+    if (lane == 0)
+      atomicAdd(total, local);
+  }
 }
 
 // CLEAN
@@ -186,7 +230,7 @@ int kmeansCUDA(Rng &rng, const std::string &inputFile,
     } else {
       std::cout << "Directory already exists" << std::endl;
     }
-  } catch (std::exception e) {
+  } catch (std::exception &e) {
     std::cout << e.what() << std::endl;
   }
 
@@ -247,7 +291,7 @@ int kmeansCUDA(Rng &rng, const std::string &inputFile,
 
   CUDA_CHECK(cudaEventRecord(startAllEvt));
 
-  size_t sharedMem = (2 * numClusters * datafmt.cols + 1) * sizeof(double) +
+  size_t sharedMem = (2 * numClusters * datafmt.cols) * sizeof(double) +
                      numClusters * sizeof(int);
 
   for (int r = 0; r < repetitions; r++) {
@@ -267,15 +311,14 @@ int kmeansCUDA(Rng &rng, const std::string &inputFile,
     size_t numSteps = 0;
     do {
       CUDA_CHECK(cudaMemset(pchanged, 0, sizeof(bool)));
-      CUDA_CHECK(cudaMemset(psqDist, 0, sizeof(double)));
 
       // if (numSteps == 0) {
       //   std::cout << "Before" << std::endl;
       //   debugCentroids(centroids, datafmt);
       // }
       assignPtsToCentroids<<<blocks, threads, sharedMem>>>(
-          pdata, pcentroids, pPointToCentroid, psums, pcounts, psqDist,
-          datafmt.rows, datafmt.cols, numClusters, pchanged);
+          pdata, pcentroids, pPointToCentroid, psums, pcounts, datafmt.rows,
+          datafmt.cols, numClusters, pchanged);
       updateCentroids<<<1, numClusters>>>(pcentroids, psums, pcounts,
                                           datafmt.cols, numClusters);
       // updateCentroids(allData.data(), centroids.data(),
@@ -307,13 +350,13 @@ int kmeansCUDA(Rng &rng, const std::string &inputFile,
 
     } while (changed); // end while changed
 
-    // sqDist still holds the last pass: no assignment changed, so the
-    // centroids it measured against were already the means -> final SSE
     double distSum = 0;
+    CUDA_CHECK(cudaMemset(psqDist, 0, sizeof(double)));
+    sumSquaredDist<<<blocks, threads>>>(pdata, pcentroids, pPointToCentroid,
+                                        psqDist, datafmt.rows, datafmt.cols);
+    CUDA_CHECK(cudaGetLastError());
     CUDA_CHECK(
         cudaMemcpy(&distSum, psqDist, sizeof(double), cudaMemcpyDeviceToHost));
-    CUDA_CHECK(cudaMemcpy(pointsCentroid.data(), pPointToCentroid,
-                          datafmt.rows * sizeof(int), cudaMemcpyDeviceToHost));
 
     if (distSum < bestDistSquaredSum) {
       bestDistSquaredSum = distSum;
