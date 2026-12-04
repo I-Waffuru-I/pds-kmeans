@@ -1,0 +1,4 @@
+host=j33g11
+CPU(s):                                  36
+Model name:                              Intel(R) Xeon(R) Gold 6140 CPU @ 2.30GHz
+CPU(s) scaling MHz:                      100%

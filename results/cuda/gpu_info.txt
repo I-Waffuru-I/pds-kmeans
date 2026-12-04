@@ -1,0 +1,2 @@
+name, clocks.max.sm [MHz], clocks.max.memory [MHz], memory.total [MiB]
+Tesla P100-SXM2-16GB, 1480 MHz, 715 MHz, 16384 MiB

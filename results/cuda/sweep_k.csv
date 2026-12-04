@@ -1,0 +1,3 @@
+label,gpu,dataset,blocks,threads,k,run,bestdist,seconds,steps
+baseline_serial,Tesla_P100-SXM2-16GB,100000x5.csv,,,4,1,,,80;40;63;21;25
+baseline_omp8,Tesla_P100-SXM2-16GB,100000x5.csv,,,4,1,,,80;40;63;21;25
