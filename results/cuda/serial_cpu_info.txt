@@ -1,4 +1,4 @@
-host=j33g11
-CPU(s):                                  36
-Model name:                              Intel(R) Xeon(R) Gold 6140 CPU @ 2.30GHz
-CPU(s) scaling MHz:                      100%
+host=k28g30
+CPU(s):                                  72
+Model name:                              Intel(R) Xeon(R) Platinum 8360Y CPU @ 2.40GHz
+CPU(s) scaling MHz:                      40%
