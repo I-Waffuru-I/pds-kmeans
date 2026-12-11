@@ -28,3 +28,9 @@ int kmeansCUDA(Rng &rng, const std::string &inputFile,
                int repetitions, int numBlocks, int numThreads,
                const std::string &centroidDebugFileName,
                const std::string &clusterDebugFileName);
+
+int kmeansMPI(Rng &rng, const std::string &inputFile,
+              const std::string &outputFileName, int numClusters,
+              int repetitions, int numBlocks, int numThreads,
+              const std::string &centroidDebugFileName,
+              const std::string &clusterDebugFileName);
